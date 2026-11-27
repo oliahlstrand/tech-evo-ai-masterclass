@@ -47,9 +47,14 @@ function extractToolCall(text: string): (() => Promise<string>) | null {
   for (const line of text.split("\n")) {
     const match = line.trim().match(/^tool:\s*(\w+)\((.*)\)$/);
     if (!match) continue;
-    const tool = tools[match[1]!]!;
+    const toolName = match[1]!;
     const input = JSON.parse(match[2]!);
-    return () => tool(input);
+    return async () => {
+      if (!Object.hasOwn(tools, toolName)) {
+        throw new Error(`Unknown tool: ${toolName}`);
+      }
+      return tools[toolName]!(input);
+    };
   }
   return null;
 }
@@ -95,10 +100,18 @@ async function runLoop(prompt: string): Promise<void> {
     await addMessage({ role: "assistant", content: reply });
     console.log(reply)
 
-    const toolCall = extractToolCall(reply);
-    if (toolCall === null) break;
+    let toolResult: string;
 
-    const toolResult = await toolCall();
+    try {
+      const toolCall = extractToolCall(reply);
+      if (toolCall === null) break;
+
+      toolResult = await toolCall();
+    } catch (error) {
+      const errorMessage = error instanceof Error ? error.message : String(error);
+      toolResult = `Tool error: ${errorMessage}`;
+    }
+
     await addMessage({
       role: "user",
       content: `tool_result(${JSON.stringify(toolResult)})`,
