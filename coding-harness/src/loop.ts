@@ -1,5 +1,5 @@
 import { exec } from "node:child_process";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 
 interface Message {
@@ -49,7 +49,7 @@ function extractToolCall(text: string): (() => Promise<string>) | null {
     if (!match) continue;
     const tool = tools[match[1]!]!;
     const input = JSON.parse(match[2]!);
-    return async () => `tool_result(${JSON.stringify(await tool(input))})`;
+    return () => tool(input);
   }
   return null;
 }
@@ -71,20 +71,39 @@ ${process.cwd().replace(/\\/g, "/")}
 </cwd>
 `;
 
-const conversation: Message[] = [{ role: "system", content: systemPrompt }];
+const logFile = "conversation.jsonl";
+const maxToolResultLength = 500;
+const conversation: Message[] = [];
+
+async function addMessage(message: Message): Promise<void> {
+  conversation.push(message);
+  await appendFile(logFile, `${JSON.stringify(message)}\n`, "utf8");
+}
+
+function shortenToolResult(result: string): string {
+  if (result.length <= maxToolResultLength) return result;
+  return `${result.slice(0, maxToolResultLength)}\n...[shortened; full result is in ${logFile}]`;
+}
+
+await writeFile(logFile, "", "utf8");
+await addMessage({ role: "system", content: systemPrompt });
 
 async function runLoop(prompt: string): Promise<void> {
-  conversation.push({ role: "user", content: prompt });
+  await addMessage({ role: "user", content: prompt });
   while (true) {
     const reply = await sendMessages(conversation);
-    conversation.push({ role: "assistant", content: reply });
+    await addMessage({ role: "assistant", content: reply });
     console.log(reply)
 
     const toolCall = extractToolCall(reply);
     if (toolCall === null) break;
 
-    const output = await toolCall();
-    conversation.push({ role: "user", content: output });
+    const toolResult = await toolCall();
+    await addMessage({
+      role: "user",
+      content: `tool_result(${JSON.stringify(toolResult)})`,
+    });
+    console.log(`Tool result:\n${shortenToolResult(toolResult)}`);
   }
 }
 
@@ -95,4 +114,3 @@ for await (const chunk of process.stdin as AsyncIterable<string>) {
   if (prompt) await runLoop(prompt);
   process.stdout.write("> ");
 }
-console.error(JSON.stringify(conversation));
