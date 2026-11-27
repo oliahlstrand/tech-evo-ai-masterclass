@@ -1,4 +1,4 @@
-import { exec } from "node:child_process";
+import { exec, spawnSync } from "node:child_process";
 import { appendFile, mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 
@@ -59,6 +59,15 @@ function extractToolCall(text: string): (() => Promise<string>) | null {
   return null;
 }
 
+const gitCheck = spawnSync("git", ["rev-parse", "--git-dir"], {
+  encoding: "utf8",
+  env: { ...process.env, LC_ALL: "C" },
+});
+if (gitCheck.error) throw gitCheck.error;
+if (gitCheck.status !== 0 && !gitCheck.stderr.includes("not a git repository")) {
+  throw new Error(`Git check failed: ${gitCheck.stderr.trim()}`);
+}
+
 const systemPrompt = `You are a coding assistant operating inside a coding agent harness. Help users inspect files, run commands, and modify code.
 <tools>
 - read: Read a file's contents. Arguments: { "path": string }.
@@ -74,6 +83,11 @@ Use compact single-line JSON with double quotes. After you receive a tool_result
 <cwd>
 ${process.cwd().replace(/\\/g, "/")}
 </cwd>
+<environment>
+Date: ${new Date().toLocaleDateString("sv-SE")}
+Operating system: ${process.platform}
+Git repository: ${gitCheck.status === 0 ? "yes" : "no"}
+</environment>
 `;
 
 const logFile = "conversation.jsonl";
