@@ -20,7 +20,8 @@ async function sendMessages(conversation: Message[]) {
       messages: conversation,
     }),
   });
-  const data = await response.json()
+
+  const data = await response.json();
   return data.choices[0].message.content;
 }
 
@@ -36,39 +37,98 @@ const tools: Record<string, (input: any) => Promise<string>> = {
     await writeFile(path, content.replace(oldText, newText), "utf8");
     return `edit: updated ${path}`;
   },
-  bash: ({ command }) => new Promise((resolve) => {
-    exec(command, (_error, stdout, stderr) => {
-      resolve(`${stdout}${stderr}`.trim() || "(no output)");
-    });
-  }),
+  bash: ({ command }) =>
+    new Promise((resolve) => {
+      exec(command, (_error, stdout, stderr) => {
+        resolve(`${stdout}${stderr}`.trim() || "(no output)");
+      });
+    }),
 };
 
 function extractToolCall(text: string): (() => Promise<string>) | null {
   for (const line of text.split("\n")) {
     const match = line.trim().match(/^tool:\s*(\w+)\((.*)\)$/);
     if (!match) continue;
+
     const toolName = match[1]!;
     const input = JSON.parse(match[2]!);
-    return async () => {
-      if (!Object.hasOwn(tools, toolName)) {
-        throw new Error(`Unknown tool: ${toolName}`);
-      }
-      return tools[toolName]!(input);
-    };
+
+    if (!Object.hasOwn(tools, toolName)) {
+      throw new Error(`Unknown tool: ${toolName}`);
+    }
+
+    return () => tools[toolName]!(input);
   }
+
   return null;
 }
 
-const gitCheck = spawnSync("git", ["rev-parse", "--git-dir"], {
-  encoding: "utf8",
-  env: { ...process.env, LC_ALL: "C" },
-});
-if (gitCheck.error) throw gitCheck.error;
-if (gitCheck.status !== 0 && !gitCheck.stderr.includes("not a git repository")) {
-  throw new Error(`Git check failed: ${gitCheck.stderr.trim()}`);
+const logFile = "conversation.jsonl";
+const maxToolResultLength = 500;
+const conversation: Message[] = [];
+const resumeNotice =
+  "Resumed session: files and environment details may have changed. " +
+  "Read files again and verify environment details before relying on earlier results.";
+let resumed = process.argv.includes("--resume");
+
+async function addMessage(message: Message): Promise<void> {
+  conversation.push(message);
+  await appendFile(logFile, `${JSON.stringify(message)}\n`, "utf8");
 }
 
-const systemPrompt = `You are a coding assistant operating inside a coding agent harness. Help users inspect files, run commands, and modify code.
+function shortenToolResult(result: string): string {
+  if (result.length <= maxToolResultLength) return result;
+
+  return `${result.slice(0, maxToolResultLength)}\n...[shortened; full result is in ${logFile}]`;
+}
+
+if (resumed) {
+  const savedLog = await readFile(logFile, "utf8");
+
+  if (!savedLog.endsWith("\n")) {
+    throw new Error("Session log is empty or incomplete.");
+  }
+
+  for (const line of savedLog.slice(0, -1).split("\n")) {
+    const message: unknown = JSON.parse(line);
+
+    if (
+      typeof message !== "object" ||
+      message === null ||
+      !("role" in message) ||
+      !("content" in message) ||
+      (message.role !== "system" &&
+        message.role !== "user" &&
+        message.role !== "assistant") ||
+      typeof message.content !== "string"
+    ) {
+      throw new Error("Session log contains an invalid message.");
+    }
+
+    conversation.push({ role: message.role, content: message.content });
+  }
+
+  if (conversation[0]?.role !== "system") {
+    throw new Error("Session log must start with a system message.");
+  }
+
+  console.warn(resumeNotice);
+} else {
+  const gitCheck = spawnSync("git", ["rev-parse", "--git-dir"], {
+    encoding: "utf8",
+    env: { ...process.env, LC_ALL: "C" },
+  });
+
+  if (gitCheck.error) throw gitCheck.error;
+
+  if (
+    gitCheck.status !== 0 &&
+    !gitCheck.stderr.includes("not a git repository")
+  ) {
+    throw new Error(`Git check failed: ${gitCheck.stderr.trim()}`);
+  }
+
+  const systemPrompt = `You are a coding assistant operating inside a coding agent harness. Help users inspect files, run commands, and modify code.
 <tools>
 - read: Read a file's contents. Arguments: { "path": string }.
 - write: Create or overwrite a file. Arguments: { "path": string, "content": string }.
@@ -90,54 +150,21 @@ Git repository: ${gitCheck.status === 0 ? "yes" : "no"}
 </environment>
 `;
 
-const logFile = "conversation.jsonl";
-const maxToolResultLength = 500;
-const conversation: Message[] = [];
-
-async function addMessage(message: Message): Promise<void> {
-  conversation.push(message);
-  await appendFile(logFile, `${JSON.stringify(message)}\n`, "utf8");
-}
-
-function shortenToolResult(result: string): string {
-  if (result.length <= maxToolResultLength) return result;
-  return `${result.slice(0, maxToolResultLength)}\n...[shortened; full result is in ${logFile}]`;
-}
-
-if (process.argv.includes("--resume")) {
-  const savedLog = await readFile(logFile, "utf8");
-  if (!savedLog.endsWith("\n")) {
-    throw new Error("Session log is empty or incomplete.");
-  }
-
-  for (const line of savedLog.slice(0, -1).split("\n")) {
-    const message: unknown = JSON.parse(line);
-    if (
-      typeof message !== "object" || message === null ||
-      !("role" in message) || !("content" in message) ||
-      (message.role !== "system" && message.role !== "user" && message.role !== "assistant") ||
-      typeof message.content !== "string"
-    ) {
-      throw new Error("Session log contains an invalid message.");
-    }
-    conversation.push({ role: message.role, content: message.content });
-  }
-
-  if (conversation[0]?.role !== "system") {
-    throw new Error("Session log must start with a system message.");
-  }
-  console.warn("Resumed session: files and environment details may have changed. Read files again before relying on earlier results.");
-} else {
   await writeFile(logFile, "", "utf8");
   await addMessage({ role: "system", content: systemPrompt });
 }
 
 async function runLoop(prompt: string): Promise<void> {
-  await addMessage({ role: "user", content: prompt });
+  await addMessage({
+    role: "user",
+    content: resumed ? `${resumeNotice}\n\n${prompt}` : prompt,
+  });
+  resumed = false;
+
   while (true) {
     const reply = await sendMessages(conversation);
     await addMessage({ role: "assistant", content: reply });
-    console.log(reply)
+    console.log(reply);
 
     let toolResult: string;
 
@@ -164,5 +191,6 @@ process.stdout.write("> ");
 for await (const chunk of process.stdin as AsyncIterable<string>) {
   const prompt = chunk.trim();
   if (prompt) await runLoop(prompt);
+
   process.stdout.write("> ");
 }
