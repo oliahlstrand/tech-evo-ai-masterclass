@@ -104,8 +104,33 @@ function shortenToolResult(result: string): string {
   return `${result.slice(0, maxToolResultLength)}\n...[shortened; full result is in ${logFile}]`;
 }
 
-await writeFile(logFile, "", "utf8");
-await addMessage({ role: "system", content: systemPrompt });
+if (process.argv.includes("--resume")) {
+  const savedLog = await readFile(logFile, "utf8");
+  if (!savedLog.endsWith("\n")) {
+    throw new Error("Session log is empty or incomplete.");
+  }
+
+  for (const line of savedLog.slice(0, -1).split("\n")) {
+    const message: unknown = JSON.parse(line);
+    if (
+      typeof message !== "object" || message === null ||
+      !("role" in message) || !("content" in message) ||
+      (message.role !== "system" && message.role !== "user" && message.role !== "assistant") ||
+      typeof message.content !== "string"
+    ) {
+      throw new Error("Session log contains an invalid message.");
+    }
+    conversation.push({ role: message.role, content: message.content });
+  }
+
+  if (conversation[0]?.role !== "system") {
+    throw new Error("Session log must start with a system message.");
+  }
+  console.warn("Resumed session: files and environment details may have changed. Read files again before relying on earlier results.");
+} else {
+  await writeFile(logFile, "", "utf8");
+  await addMessage({ role: "system", content: systemPrompt });
+}
 
 async function runLoop(prompt: string): Promise<void> {
   await addMessage({ role: "user", content: prompt });
