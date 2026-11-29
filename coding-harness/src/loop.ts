@@ -34,7 +34,13 @@ async function sendMessages(conversation: Message[]) {
   });
 
   const data = await response.json();
-  return data.choices[0].message.content;
+  const content = data.choices[0].message.content;
+
+  if (typeof content !== "string") {
+    throw new Error("Model response did not contain text.");
+  }
+
+  return content;
 }
 
 const tools: Record<string, (input: any) => Promise<string>> = {
