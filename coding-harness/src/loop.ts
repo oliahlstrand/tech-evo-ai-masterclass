@@ -187,23 +187,7 @@ async function restoreSession(): Promise<void> {
 }
 
 function isGitRepository(): boolean {
-  const result = spawnSync("git", ["rev-parse", "--git-dir"], {
-    encoding: "utf8",
-    env: { ...process.env, LC_ALL: "C" },
-  });
-
-  if (result.error) {
-    throw result.error;
-  }
-
-  if (
-    result.status !== 0 &&
-    !result.stderr.includes("not a git repository")
-  ) {
-    throw new Error(`Git check failed: ${result.stderr.trim()}`);
-  }
-
-  return result.status === 0;
+  return spawnSync("git", ["rev-parse", "--git-dir"]).status === 0;
 }
 
 function createSystemPrompt(): string {
