@@ -1,13 +1,9 @@
 import { exec, spawnSync } from "node:child_process";
 import { appendFile, mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
-
 import OpenAI from "openai";
 
-interface Message {
-  role: "system" | "user" | "assistant";
-  content: string;
-}
+type Message = OpenAI.Chat.Completions.ChatCompletionMessageParam;
 
 const logFile = "conversation.jsonl";
 const maxToolResultPreviewLength = 500;
@@ -37,15 +33,10 @@ async function sendMessages(conversation: Message[]) {
     model: "deepseek/deepseek-v4-flash",
     max_tokens: 4000,
     messages: conversation,
+    tools: toolDefinitions,
   });
 
-  const content = response.choices[0]?.message.content;
-
-  if (typeof content !== "string") {
-    throw new Error("Model response did not contain text.");
-  }
-
-  return content;
+  return response.choices[0].message;
 }
 
 const tools: Record<string, (input: any) => Promise<string>> = {
@@ -73,24 +64,63 @@ const tools: Record<string, (input: any) => Promise<string>> = {
     }),
 };
 
-function extractToolCall(text: string): (() => Promise<string>) | null {
-  for (const line of text.split("\n")) {
-    const match = line.trim().match(/^tool:\s*(\w+)\((.*)\)$/);
-
-    if (!match) continue;
-
-    const toolName = match[1]!;
-    const input = JSON.parse(match[2]!);
-
-    if (!Object.hasOwn(tools, toolName)) {
-      throw new Error(`Unknown tool: ${toolName}`);
-    }
-
-    return () => tools[toolName]!(input);
-  }
-
-  return null;
-}
+const toolDefinitions: OpenAI.Chat.Completions.ChatCompletionTool[] = [
+  {
+    type: "function",
+    function: {
+      name: "read",
+      description: "Read a file's contents.",
+      parameters: {
+        type: "object",
+        properties: { path: { type: "string" } },
+        required: ["path"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "write",
+      description: "Create or overwrite a file.",
+      parameters: {
+        type: "object",
+        properties: {
+          path: { type: "string" },
+          content: { type: "string" },
+        },
+        required: ["path", "content"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "edit",
+      description: "Replace exact text in a file.",
+      parameters: {
+        type: "object",
+        properties: {
+          path: { type: "string" },
+          oldText: { type: "string" },
+          newText: { type: "string" },
+        },
+        required: ["path", "oldText", "newText"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "bash",
+      description: "Run a shell command.",
+      parameters: {
+        type: "object",
+        properties: { command: { type: "string" } },
+        required: ["command"],
+      },
+    },
+  },
+];
 
 function formatToolResultForTerminal(result: string): string {
   if (result.length <= maxToolResultPreviewLength) {
@@ -107,43 +137,12 @@ async function addMessage(message: Message): Promise<void> {
   await appendFile(logFile, `${JSON.stringify(message)}\n`, "utf8");
 }
 
-function isMessage(value: unknown): value is Message {
-  return (
-    typeof value === "object" &&
-    value !== null &&
-    "role" in value &&
-    "content" in value &&
-    typeof value.content === "string" &&
-    (
-      value.role === "system" ||
-      value.role === "user" ||
-      value.role === "assistant"
-    )
-  );
-}
-
 async function restoreSession(): Promise<void> {
   const savedLog = await readFile(logFile, "utf8");
 
-  if (!savedLog.endsWith("\n")) {
-    throw new Error("Session log is empty or incomplete.");
-  }
-
-  for (const line of savedLog.slice(0, -1).split("\n")) {
-    const message: unknown = JSON.parse(line);
-
-    if (!isMessage(message)) {
-      throw new Error("Session log contains an invalid message.");
-    }
-
-    conversation.push({
-      role: message.role,
-      content: message.content,
-    });
-  }
-
-  if (conversation[0]?.role !== "system") {
-    throw new Error("Session log must start with a system message.");
+  for (const line of savedLog.trimEnd().split("\n")) {
+    const message: Message = JSON.parse(line);
+    conversation.push(message);
   }
 }
 
@@ -169,16 +168,6 @@ function isGitRepository(): boolean {
 
 function createSystemPrompt(): string {
   return `You are a coding assistant operating inside a coding agent harness. Help users inspect files, run commands, and modify code.
-<tools>
-- read: Read a file's contents. Arguments: { "path": string }.
-- write: Create or overwrite a file. Arguments: { "path": string, "content": string }.
-- edit: Replace exact text in a file. oldText must appear exactly once. Arguments: { "path": string, "oldText": string, "newText": string }.
-- bash: Run a shell command. Arguments: { "command": string, "timeout"?: number (ms) }.
-
-When you want to use a tool, reply with exactly one line in the format:
-tool: NAME({"arg": "value"})
-Use compact single-line JSON with double quotes. After you receive a tool_result(...) message, continue the task. If no tool is needed, just respond normally with your answer.
-</tools>
 
 <cwd>
 ${process.cwd().replace(/\\/g, "/")}
@@ -204,30 +193,46 @@ async function runLoop(prompt: string): Promise<void> {
   while (true) {
     const reply = await sendMessages(conversation);
 
-    await addMessage({ role: "assistant", content: reply });
-    console.log(reply);
+    await addMessage(reply);
 
-    let toolResult: string;
-
-    try {
-      const toolCall = extractToolCall(reply);
-
-      if (toolCall === null) break;
-
-      toolResult = await toolCall();
-    } catch (error) {
-      const errorMessage =
-        error instanceof Error ? error.message : String(error);
-
-      toolResult = `Tool error: ${errorMessage}`;
+    if (reply.content) {
+      console.log(reply.content);
     }
 
-    await addMessage({
-      role: "user",
-      content: `tool_result(${JSON.stringify(toolResult)})`,
-    });
+    if (!reply.tool_calls?.length) break;
 
-    console.log(`Tool result:\n${formatToolResultForTerminal(toolResult)}`);
+    for (const call of reply.tool_calls) {
+      let toolResult: string;
+
+      try {
+        if (call.type !== "function") {
+          throw new Error("Unsupported tool type.");
+        }
+
+        const { name, arguments: args } = call.function;
+
+        console.log(`Tool call: ${name}(${args})`);
+
+        if (!Object.hasOwn(tools, name)) {
+          throw new Error(`Unknown tool: ${name}`);
+        }
+
+        toolResult = await tools[name]!(JSON.parse(args));
+      } catch (error) {
+        const errorMessage =
+          error instanceof Error ? error.message : String(error);
+
+        toolResult = `Tool error: ${errorMessage}`;
+      }
+
+      await addMessage({
+        role: "tool",
+        tool_call_id: call.id,
+        content: toolResult,
+      });
+
+      console.log(`Tool result:\n${formatToolResultForTerminal(toolResult)}`);
+    }
   }
 }
 
