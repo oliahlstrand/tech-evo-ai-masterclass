@@ -2,6 +2,8 @@ import { exec, spawnSync } from "node:child_process";
 import { appendFile, mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 
+import OpenAI from "openai";
+
 interface Message {
   role: "system" | "user" | "assistant";
   content: string;
@@ -19,22 +21,25 @@ const shouldResume = process.argv.includes("--resume");
 
 let pendingResumeNotice = shouldResume;
 
+const apiKey = process.env["OPENROUTER_API_KEY"];
+
+if (!apiKey) {
+  throw new Error("OPENROUTER_API_KEY is not set.");
+}
+
+const client = new OpenAI({
+  baseURL: "https://openrouter.ai/api/v1",
+  apiKey,
+});
+
 async function sendMessages(conversation: Message[]) {
-  const response = await fetch("https://openrouter.ai/api/v1/chat/completions", {
-    method: "POST",
-    headers: {
-      "Authorization": `Bearer ${process.env["OPENROUTER_API_KEY"]!}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      model: "deepseek/deepseek-v4-flash",
-      max_tokens: 4000,
-      messages: conversation,
-    }),
+  const response = await client.chat.completions.create({
+    model: "deepseek/deepseek-v4-flash",
+    max_tokens: 4000,
+    messages: conversation,
   });
 
-  const data = await response.json();
-  const content = data.choices[0].message.content;
+  const content = response.choices[0]?.message.content;
 
   if (typeof content !== "string") {
     throw new Error("Model response did not contain text.");
