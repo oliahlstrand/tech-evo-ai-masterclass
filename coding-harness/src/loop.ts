@@ -1,9 +1,15 @@
 import { exec, spawnSync } from "node:child_process";
 import { appendFile, mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import OpenAI from "openai";
 
 type Message = OpenAI.Chat.Completions.ChatCompletionMessageParam;
+
+type OpenRouterReasoningDelta = {
+  reasoning?: string;
+  reasoning_details?: unknown[];
+};
 
 const logFile = "conversation.jsonl";
 const maxToolResultPreviewLength = 500;
@@ -29,14 +35,48 @@ const client = new OpenAI({
 });
 
 async function sendMessages(conversation: Message[]) {
-  const response = await client.chat.completions.create({
+  let printing = Promise.resolve();
+  let reasoning = "";
+  const reasoningDetails: unknown[] = [];
+
+  const stream = client.chat.completions.stream({
     model: "deepseek/deepseek-v4-flash",
     max_tokens: 4000,
     messages: conversation,
     tools: toolDefinitions,
   });
 
-  return response.choices[0].message;
+  stream.on("content.delta", ({ delta }) => {
+    printing = printing.then(async () => {
+      for (const character of delta) {
+        process.stdout.write(character);
+        await delay(5);
+      }
+    });
+  });
+
+  stream.on("chunk", (chunk) => {
+    const delta = chunk.choices[0]?.delta as OpenRouterReasoningDelta | undefined;
+    reasoning += delta?.reasoning ?? "";
+    reasoningDetails.push(...(delta?.reasoning_details ?? []));
+  });
+
+  const message = await stream.finalMessage();
+  await printing;
+
+  if (reasoning) {
+    Object.assign(message, { reasoning });
+  }
+
+  if (reasoningDetails.length > 0) {
+    Object.assign(message, { reasoning_details: reasoningDetails });
+  }
+
+  if (message.content) {
+    process.stdout.write("\n");
+  }
+
+  return message;
 }
 
 const tools: Record<string, (input: any) => Promise<string>> = {
@@ -194,10 +234,6 @@ async function runLoop(prompt: string): Promise<void> {
     const reply = await sendMessages(conversation);
 
     await addMessage(reply);
-
-    if (reply.content) {
-      console.log(reply.content);
-    }
 
     if (!reply.tool_calls?.length) break;
 
