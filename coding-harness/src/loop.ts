@@ -266,6 +266,20 @@ if (shouldResume) {
   await addMessage({ role: "system", content: systemPrompt });
 }
 
+const instructions = await readFile("AGENTS.md", "utf8").catch(
+  (error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return undefined;
+    throw error;
+  },
+);
+
+if (instructions !== undefined) {
+  await addMessage({
+    role: "system",
+    content: `Project instructions:\n${instructions}`,
+  });
+}
+
 process.stdin.setEncoding("utf8");
 process.stdout.write("> ");
 
